@@ -1,4 +1,4 @@
-const CACHE = "clean-map-v15";
+const CACHE = "clean-map-v17";
 const ASSETS = [
   "./",
   "./index.html",
@@ -11,10 +11,14 @@ const ASSETS = [
   "./js/supabase-config.js",
   "./js/leaflet-map.js",
   "./js/tasks-api.js",
+  "./js/task-scale.js",
+  "./js/coordination-api.js",
   "./js/auth.js",
   "./js/photos.js",
   "./js/reports-api.js",
   "./js/activity-api.js",
+  "./js/community-api.js",
+  "./js/reputation.js",
   "./reset.html",
   "./js/reset.js",
   "./js/figma-tokens.json",

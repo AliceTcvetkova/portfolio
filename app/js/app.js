@@ -1,19 +1,42 @@
-import { FALLBACK_ROWS, CAMPAIGN, REPORT_CATEGORIES } from "./data.js";
+import { FALLBACK_ROWS, CAMPAIGN, REPORT_CATEGORIES, REPORT_SCALES } from "./data.js";
 import { loadFigmaTokens, applyFigmaTokens, figmaScreenAsset } from "./figma.js";
-import { DEV_MODE, MVP, appLocale, t, toggleLocale } from "./mvp-settings.js";
+import { DEV_MODE, MVP, appLocale, t, toggleLocale, formatLocationLabel, localizeLocationName, pilotCityShort } from "./mvp-settings.js";
 import { getSupabase } from "./supabase-client.js";
-import { loadTasksFromSupabase, normalizeTask, requestUserLocation, sortByDistance, filterPlayableTasks } from "./tasks-api.js";
+import { loadTasksFromSupabase, normalizeTask, requestUserLocation, sortByDistance, filterPlayableTasks, getSeverityLabel, formatTaskReported } from "./tasks-api.js";
+import { needsCoordination, scaleLabel, scaleHint, boolLabel, cleanupMethodLabel } from "./task-scale.js";
+import {
+  fetchTaskCoordination,
+  joinTaskCoordination,
+  requestForceTake,
+  confirmForceTake,
+  applyCoordinationToTask
+} from "./coordination-api.js";
 import { destroyMaps, mountLeafletMap } from "./leaflet-map.js";
 import { getSession, loadProfile, signIn, signUp, signOut, formatAuthError, requestPasswordReset } from "./auth.js";
 import { createReport, createSubmission } from "./reports-api.js";
-import { loadUserActivity } from "./activity-api.js";
+import { loadCommunityLeaderboard, DEMO_COMMUNITY } from "./community-api.js";
+import {
+  getReputationRank,
+  rankLabel,
+  rankHint,
+  rankEmoji,
+  confirmedImpact,
+  sortCommunityMembers
+} from "./reputation.js";
 
 const state = {
   screen: "onboarding",
   tab: "Map",
   selectedTaskId: null,
   reportCategory: REPORT_CATEGORIES[0],
-  acceptedTaskId: null,
+  reportScale: "medium",
+  reportBinsNearby: null,
+  reportCleanupByHand: true,
+  reportTransitAccessible: null,
+  taskCoordination: {},
+  myTasks: {},
+  taskFilter: "all",
+  proofSubmitting: false,
   onboardingDone: localStorage.getItem("cleanMapOnboarded") === "1",
   figmaOverlay: localStorage.getItem("cleanMapFigmaOverlay") === "1",
   userLocation: null,
@@ -28,6 +51,11 @@ const state = {
   proofAfterFile: null,
   proofAfterUrl: null,
   activity: { reports: [], submissions: [] },
+  reportStats: { pending: 0, onMap: 0 },
+  reportSubmitting: false,
+  community: [],
+  communityLoading: false,
+  communitySort: "points",
   mapRefreshing: false
 };
 
@@ -38,6 +66,7 @@ const TAB_LABELS = {
   Map: "tabMap",
   Report: "tabReport",
   Tasks: "tabTasks",
+  Community: "tabCommunity",
   Profile: "tabProfile"
 };
 
@@ -45,9 +74,13 @@ const screens = {
   onboarding: { title: "Clean Map", subtitleKey: "screenOnboardingSubtitle", tab: "Home", hideTabs: true },
   map: { titleKey: "screenMapTitle", subtitleKey: "screenMapSubtitle", tab: "Map" },
   report: { titleKey: "screenReportTitle", subtitleKey: "screenReportSubtitle", tab: "Report" },
+  "report-sent": { titleKey: "reportSentTitle", subtitleKey: "reportSentSubtitle", tab: "Report" },
+  "tasks-list": { titleKey: "screenTasksListTitle", subtitleKey: "screenTasksListSubtitle", tab: "Tasks" },
+  "task-accepted": { titleKey: "taskAddedTitle", subtitleKey: "taskAddedSubtitle", tab: "Tasks" },
   task: { titleKey: "screenTaskTitle", subtitleKey: "screenTaskSubtitle", tab: "Tasks" },
   proof: { titleKey: "screenProofTitle", subtitleKey: "screenProofSubtitle", tab: "Tasks" },
-  verify: { titleKey: "screenVerifyTitle", subtitleKey: "screenVerifySubtitle", tab: "Tasks" },
+  "proof-sent": { titleKey: "proofSentTitle", subtitleKey: "proofSentSubtitle", tab: "Tasks" },
+  community: { titleKey: "screenCommunityTitle", subtitleKey: "screenCommunitySubtitle", tab: "Community" },
   profile: { titleKey: "screenProfileTitle", subtitleKey: "screenProfileSubtitle", tab: "Profile" },
   sponsor: { titleKey: "screenSponsorTitle", subtitleKey: "screenSponsorSubtitle", tab: "Sponsor" }
 };
@@ -58,13 +91,300 @@ const installBanner = document.getElementById("install-banner");
 let deferredPrompt = null;
 let toastTimer = null;
 
+function myTasksStorageKey() {
+  const userId = state.session?.user?.id;
+  return userId ? `cleanMapMyTasks:${userId}` : null;
+}
+
+function legacyActiveTasksStorageKey() {
+  const userId = state.session?.user?.id;
+  return userId ? `cleanMapActiveTasks:${userId}` : null;
+}
+
+function syncMyTasksFromStorage() {
+  const key = myTasksStorageKey();
+  if (!key) {
+    state.myTasks = {};
+    return;
+  }
+  try {
+    state.myTasks = JSON.parse(localStorage.getItem(key) || "{}");
+  } catch (_) {
+    state.myTasks = {};
+  }
+  const legacyKey = legacyActiveTasksStorageKey();
+  if (legacyKey && Object.keys(state.myTasks).length === 0) {
+    try {
+      const legacyIds = JSON.parse(localStorage.getItem(legacyKey) || "[]");
+      legacyIds.forEach((id) => {
+        state.myTasks[id] = { status: "active" };
+      });
+      if (legacyIds.length) persistMyTasks();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
+function persistMyTasks() {
+  const key = myTasksStorageKey();
+  if (!key) return;
+  localStorage.setItem(key, JSON.stringify(state.myTasks));
+}
+
+function snapshotTaskMeta(task) {
+  return {
+    status: "active",
+    title: task.title,
+    location: task.location,
+    reward: task.reward,
+    severity: task.severity,
+    scale: task.scale,
+    minParticipants: task.minParticipants
+  };
+}
+
+function getTaskMineStatus(taskId) {
+  return state.myTasks[taskId]?.status || null;
+}
+
+function isActiveTask(taskId) {
+  return getTaskMineStatus(taskId) === "active";
+}
+
+function isPendingReviewTask(taskId) {
+  return getTaskMineStatus(taskId) === "pending_review";
+}
+
+function isMyTask(taskId) {
+  return !!getTaskMineStatus(taskId);
+}
+
+function addActiveTask(task) {
+  if (!task?.id || isMyTask(task.id)) return;
+  state.myTasks[task.id] = snapshotTaskMeta(task);
+  persistMyTasks();
+}
+
+function markTaskPendingReview(task) {
+  if (!task?.id) return;
+  const existing = state.myTasks[task.id] || snapshotTaskMeta(task);
+  state.myTasks[task.id] = { ...existing, ...snapshotTaskMeta(task), status: "pending_review" };
+  persistMyTasks();
+}
+
+function removeMyTask(taskId) {
+  if (!taskId || !state.myTasks[taskId]) return;
+  delete state.myTasks[taskId];
+  persistMyTasks();
+}
+
+function myTaskToRow(taskId, meta) {
+  return {
+    id: taskId,
+    title: meta.title || "—",
+    location: meta.location || "—",
+    reward: meta.reward ?? MVP.rewardPoints,
+    severity: meta.severity || "medium",
+    distance: "—",
+    createdAt: null,
+    mineStatus: meta.status
+  };
+}
+
+function activeTaskCount() {
+  return Object.values(state.myTasks).filter((meta) => meta.status === "active").length;
+}
+
+function getMyTaskRows() {
+  return Object.entries(state.myTasks)
+    .map(([id, meta]) => {
+      const live = state.tasks.find((task) => task.id === id);
+      if (live) return { ...live, mineStatus: meta.status };
+      return myTaskToRow(id, meta);
+    })
+    .filter((row) => row.mineStatus === "active" || row.mineStatus === "pending_review");
+}
+
+function getFilteredTasks() {
+  return state.taskFilter === "mine" ? getMyTaskRows() : state.tasks;
+}
+
+function pruneMyTasks() {
+  Object.keys(state.myTasks).forEach((id) => {
+    if (state.myTasks[id].status === "pending_review") return;
+    if (!state.tasks.some((task) => task.id === id)) {
+      delete state.myTasks[id];
+    }
+  });
+  persistMyTasks();
+}
+
+function syncMyTasksWithSubmissions() {
+  const submissions = state.activity.submissions || [];
+  submissions.forEach((sub) => {
+    const id = sub.task_id;
+    if (!id) return;
+    if (sub.status === "pending") {
+      state.myTasks[id] = {
+        status: "pending_review",
+        title: sub.tasks?.title || state.myTasks[id]?.title || "—",
+        location: sub.tasks?.location_name || state.myTasks[id]?.location || "—",
+        reward: state.myTasks[id]?.reward ?? MVP.rewardPoints,
+        severity: state.myTasks[id]?.severity || "medium"
+      };
+    } else if (sub.status === "approved") {
+      delete state.myTasks[id];
+    } else if (sub.status === "rejected" && state.tasks.some((task) => task.id === id)) {
+      const prev = state.myTasks[id] || {};
+      state.myTasks[id] = { ...prev, status: "active" };
+    } else if (sub.status === "rejected") {
+      delete state.myTasks[id];
+    }
+  });
+  persistMyTasks();
+}
+
+function proofRewardMessage(reward) {
+  return t("proofSentRewardHint").replace("{points}", String(reward ?? MVP.rewardPoints));
+}
+
+async function refreshTaskCoordination(taskId) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task?.needsCoordination) return;
+  const coord = await fetchTaskCoordination(taskId, task);
+  state.taskCoordination[taskId] = coord;
+  const idx = state.tasks.findIndex((item) => item.id === taskId);
+  if (idx >= 0) {
+    const updated = applyCoordinationToTask(state.tasks[idx], coord);
+    state.tasks[idx] = updated;
+    const userId = state.session?.user?.id;
+    if (
+      userId
+      && updated.coordinationStatus === "ready"
+      && isUserInCoord(updated, userId)
+      && !isMyTask(taskId)
+      && !isPendingReviewTask(taskId)
+    ) {
+      addActiveTask(updated);
+    }
+  }
+}
+
+async function refreshAllCoordination() {
+  const tasks = state.tasks.filter((task) => task.needsCoordination);
+  await Promise.all(tasks.map((task) => refreshTaskCoordination(task.id)));
+}
+
+function getTaskWithCoord(task) {
+  if (!task) return task;
+  const coord = state.taskCoordination[task.id];
+  return coord ? applyCoordinationToTask(task, coord) : task;
+}
+
+function isUserInCoord(task, userId) {
+  if (!userId || !task) return false;
+  return (task.participantIds || []).includes(userId);
+}
+
+function renderBoolChipRow(field, value, label) {
+  return `
+    <p class="card__label" style="margin-top:14px">${label}</p>
+    <div class="chip-row">
+      <button type="button" class="chip${value === true ? " is-active" : ""}" data-report-bool="${field}" data-bool-value="true">${t("yes")}</button>
+      <button type="button" class="chip${value === false ? " is-active" : ""}" data-report-bool="${field}" data-bool-value="false">${t("no")}</button>
+    </div>`;
+}
+
+function renderTaskParams(task) {
+  return `
+    <div class="task-params card" style="margin-top:16px;padding:16px">
+      <p class="card__label">${t("taskParamsTitle")}</p>
+      <ul class="task-params__list">
+        <li><span>${t("taskParamScale")}</span><strong>${scaleLabel(task.scale, t)}</strong><em>${scaleHint(task.scale, t)}</em></li>
+        <li><span>${t("taskParamBins")}</span><strong>${boolLabel(task.binsNearby, t)}</strong></li>
+        <li><span>${t("taskParamCleanup")}</span><strong>${cleanupMethodLabel(task.cleanupByHand, t)}</strong></li>
+        <li><span>${t("taskParamTransit")}</span><strong>${boolLabel(task.transitAccessible, t)}</strong></li>
+      </ul>
+    </div>`;
+}
+
+function renderCoordinationPanel(task) {
+  if (!task.needsCoordination) return "";
+  const userId = state.session?.user?.id;
+  const count = task.participantCount ?? 0;
+  const min = task.minParticipants ?? 5;
+  const joined = isUserInCoord(task, userId);
+  const pct = Math.min(100, Math.round((count / min) * 100));
+  const status = task.coordinationStatus;
+
+  let actions = "";
+  if (!joined && status !== "ready") {
+    actions = `<button type="button" class="btn btn--primary btn--block" data-action="join-coordination">${t("joinCoordination")}</button>`;
+  } else if (joined && status === "gathering") {
+    actions = `
+      <p class="coord-panel__wait">${t("coordWaiting")}</p>
+      <button type="button" class="btn btn--secondary btn--block" data-action="force-take">${t("forceTakeAnyway")}</button>`;
+  } else if (joined && status === "force_vote" && task.forceTake?.requested_by !== userId) {
+    actions = `
+      <p class="coord-panel__wait">${t("forceTakeVotePrompt")}</p>
+      <div class="btn-row">
+        <button type="button" class="btn btn--primary" data-action="confirm-force" data-confirm="true">${t("yes")}</button>
+        <button type="button" class="btn btn--secondary" data-action="confirm-force" data-confirm="false">${t("no")}</button>
+      </div>`;
+  } else if (joined && status === "force_vote" && task.forceTake?.requested_by === userId) {
+    actions = `<p class="coord-panel__wait">${t("forceTakeWaiting")}</p>`;
+  } else if (status === "ready") {
+    actions = `<p class="coord-panel__ready">${t("coordReady")}</p>`;
+  }
+
+  return `
+    <div class="coord-panel card" style="margin-top:16px">
+      <p class="card__label">${t("coordTitle")}</p>
+      <p class="coord-panel__counter"><strong>${count}</strong> / ${min} ${t("coordPeople")}</p>
+      <div class="coord-panel__bar"><div class="coord-panel__fill" style="width:${pct}%"></div></div>
+      ${actions}
+    </div>`;
+}
+
+function taskAcceptButton(task) {
+  if (isPendingReviewTask(task.id)) return t("viewProofStatus");
+  if (isActiveTask(task.id)) return t("continueProof");
+  if (task.needsCoordination) {
+    const userId = state.session?.user?.id;
+    if (!isUserInCoord(task, userId)) return t("joinCoordination");
+    if (task.coordinationStatus === "ready") return t("acceptTask");
+    return t("coordJoined");
+  }
+  return t("acceptTask");
+}
+
+function taskAcceptDisabled(task) {
+  if (!task.needsCoordination) return false;
+  const userId = state.session?.user?.id;
+  if (!isUserInCoord(task, userId)) return false;
+  return task.coordinationStatus !== "ready";
+}
+
+function taskMineBadge(status) {
+  if (status === "pending_review") return t("taskPendingReviewBadge");
+  if (status === "active") return t("taskActiveBadge");
+  return "";
+}
+
 function getTasks() {
   return state.tasks;
 }
 
 function selectedTask() {
   const tasks = getTasks();
-  return tasks.find((task) => task.id === state.selectedTaskId) || tasks[0] || null;
+  if (state.selectedTaskId) {
+    const live = tasks.find((task) => task.id === state.selectedTaskId);
+    if (live) return live;
+    const meta = state.myTasks[state.selectedTaskId];
+    if (meta) return myTaskToRow(state.selectedTaskId, meta);
+  }
+  return tasks[0] || null;
 }
 
 function mapSubtitle() {
@@ -115,12 +435,10 @@ function setPhotoFile(kind, file) {
 }
 
 function reportLocationText() {
-  const locale = appLocale();
   const location = getReportLocation();
   if (!location) return t("chooseReportLocation");
   const { lat, lng } = location;
-  if (locale === "ru") return `${MVP.pilotCityRu} · ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
-  return `${MVP.pilotCity} · ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+  return formatLocationLabel(lat, lng);
 }
 
 function getReportLocation() {
@@ -140,6 +458,7 @@ async function refreshAuth() {
     state.session = null;
     state.profile = null;
   }
+  syncMyTasksFromStorage();
 }
 
 function heroMapMarkup() {
@@ -188,6 +507,12 @@ function statusLabel(status) {
   return t("statusPending");
 }
 
+function reportStatusLabel(status) {
+  if (status === "approved") return t("reportStatusOnMap");
+  if (status === "rejected") return t("statusRejected");
+  return t("reportStatusPending");
+}
+
 function statusClass(status) {
   if (status === "approved") return "activity-item__status--approved";
   if (status === "rejected") return "activity-item__status--rejected";
@@ -205,12 +530,20 @@ function formatActivityDate(iso) {
 async function loadActivity() {
   if (!state.session) {
     state.activity = { reports: [], submissions: [] };
+    state.reportStats = { pending: 0, onMap: 0 };
     return;
   }
   try {
-    state.activity = await loadUserActivity(state.session.user.id);
+    const [activity, stats] = await Promise.all([
+      loadUserActivity(state.session.user.id),
+      loadReportStats(state.session.user.id)
+    ]);
+    state.activity = activity;
+    state.reportStats = stats;
+    syncMyTasksWithSubmissions();
   } catch (_) {
     state.activity = { reports: [], submissions: [] };
+    state.reportStats = { pending: 0, onMap: 0 };
   }
 }
 
@@ -236,9 +569,9 @@ function renderHeader(meta) {
 }
 
 function renderTabBar(activeTab) {
-  const tabs = ["Map", "Report", "Tasks", "Profile"];
+  const tabs = ["Map", "Report", "Tasks", "Community", "Profile"];
   return `
-    <nav class="tab-bar" aria-label="Main navigation">
+    <nav class="tab-bar tab-bar--5" aria-label="Main navigation">
       ${tabs.map((label) => `
         <button type="button" class="tab-bar__item${activeTab === label || (activeTab === "Home" && label === "Map") || (activeTab === "Sponsor" && label === "Tasks") ? " is-active" : ""}" data-tab="${label}">
           <span class="tab-bar__icon"></span>
@@ -386,10 +719,16 @@ function renderReport() {
           <input type="file" accept="image/*" capture="environment" data-photo-input="report" hidden>
           ${state.reportPhotoUrl
             ? `<img src="${state.reportPhotoUrl}" alt="">`
-            : `<div class="camera-preview__placeholder"></div>
-               <div class="camera-preview__hills"></div>
-               <span class="camera-preview__label">${t("photoBefore")}</span>
-               <span class="camera-preview__shutter"></span>`}
+            : `<div class="camera-preview__empty">
+               <span class="camera-preview__icon" aria-hidden="true">
+                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                   <path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/>
+                   <circle cx="12" cy="13" r="3.5"/>
+                 </svg>
+               </span>
+               <span class="camera-preview__label">${t("addPhoto")}</span>
+               <span class="camera-preview__hint">${t("photoBefore")}</span>
+             </div>`}
         </label>
         <div class="card" style="margin-top:16px">
           <p class="card__label" style="color:var(--green-dark)">${t("reportMapLabel")}</p>
@@ -405,8 +744,17 @@ function renderReport() {
               <button type="button" class="chip${state.reportCategory === label ? " is-active" : ""}" data-category="${label}">${label}</button>
             `).join("")}
           </div>
-          <p class="card__meta" style="margin-top:16px">${locale === "ru" ? "Награда после проверки:" : "Reward after review:"} ${MVP.rewardPoints} pts</p>
-          <button type="button" class="btn btn--primary btn--block" style="margin-top:18px" data-action="submit-report">${locale === "ru" ? "Отправить репорт" : "Submit report"}</button>
+          <p class="card__label" style="margin-top:18px">${t("reportScaleLabel")}</p>
+          <div class="chip-row">
+            ${REPORT_SCALES.map((scale) => `
+              <button type="button" class="chip${state.reportScale === scale ? " is-active" : ""}" data-report-scale="${scale}">${scaleLabel(scale, t)}</button>
+            `).join("")}
+          </div>
+          <p class="card__meta">${scaleHint(state.reportScale, t)}</p>
+          ${renderBoolChipRow("binsNearby", state.reportBinsNearby, t("reportBinsLabel"))}
+          ${renderBoolChipRow("cleanupByHand", state.reportCleanupByHand, t("reportCleanupLabel"))}
+          ${renderBoolChipRow("transitAccessible", state.reportTransitAccessible, t("reportTransitLabel"))}
+          <button type="button" class="btn btn--primary btn--block" style="margin-top:18px" data-action="submit-report"${state.reportSubmitting ? " disabled" : ""}>${state.reportSubmitting ? t("reportSubmitting") : (locale === "ru" ? "Отправить репорт" : "Submit report")}</button>
         </div>
       </div>
       ${renderTabBar("Report")}
@@ -414,23 +762,117 @@ function renderReport() {
   `;
 }
 
-function renderTask() {
+function renderReportSent() {
+  return `
+    <section class="screen is-active" data-screen="report-sent">
+      ${renderHeader(screens["report-sent"])}
+      <div class="screen__body">
+        <div class="success">
+          <div class="success__glow"><div class="success__seal">✓</div></div>
+          <p class="success__text">${t("reportSentBody")}</p>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <p class="card__label">${t("reportSentStatusLabel")}</p>
+          <p class="card__title report-status report-status--pending">${t("reportStatusPending")}</p>
+          <p class="card__meta">${t("reportSentProfileHint")}</p>
+          <div class="btn-row" style="margin-top:18px">
+            <button type="button" class="btn btn--primary" data-action="go-profile">${t("viewProfile")}</button>
+            <button type="button" class="btn btn--secondary" data-action="next-task">${t("backToMap")}</button>
+          </div>
+        </div>
+      </div>
+      ${renderTabBar("Report")}
+    </section>
+  `;
+}
+
+function renderTasksList() {
+  const tasks = getFilteredTasks();
+  const locale = appLocale();
+  return `
+    <section class="screen is-active" data-screen="tasks-list">
+      ${renderHeader(screens["tasks-list"])}
+      <div class="screen__body screen__body--scroll">
+        <div class="chip-row task-filter">
+          <button type="button" class="chip${state.taskFilter === "all" ? " is-active" : ""}" data-task-filter="all">${t("tasksFilterAll")}</button>
+          <button type="button" class="chip${state.taskFilter === "mine" ? " is-active" : ""}" data-task-filter="mine">${t("tasksFilterMine")}</button>
+        </div>
+        ${tasks.length
+          ? tasks.map((task) => renderTaskListCard(task, locale)).join("")
+          : `<p class="activity-empty">${state.taskFilter === "mine" ? t("noMyTasks") : t("noTasks")}</p>`}
+      </div>
+      ${renderTabBar("Tasks")}
+    </section>
+  `;
+}
+
+function renderTaskListCard(task, locale) {
+  const row = getTaskWithCoord(task);
+  const mineStatus = row.mineStatus || getTaskMineStatus(row.id);
+  const badge = taskMineBadge(mineStatus);
+  const badgeClass = mineStatus === "pending_review" ? " task-card__badge--pending" : "";
+  const coordMeta = row.needsCoordination
+    ? `<span class="task-card__coord">${row.participantCount ?? 0}/${row.minParticipants} ${t("coordPeopleShort")}</span>`
+    : "";
+  return `
+    <button type="button" class="card task-card" data-task-id="${row.id}" style="margin-top:12px;width:100%;text-align:left">
+      <div class="task-card__head">
+        <p class="card__label severity--${row.severity}">${getSeverityLabel(row.severity, locale)} · ${scaleLabel(row.scale, t)}</p>
+        ${badge ? `<span class="task-card__badge${badgeClass}">${badge}</span>` : ""}
+      </div>
+      <h2 class="card__title">${row.title}</h2>
+      <p class="card__meta">${localizeLocationName(row.location, locale)} · ${row.distance}${row.reward != null ? ` · ${row.reward} pts` : ""}</p>
+      ${coordMeta}
+    </button>
+  `;
+}
+
+function renderTaskAccepted() {
   const task = selectedTask();
+  return `
+    <section class="screen is-active" data-screen="task-accepted">
+      ${renderHeader(screens["task-accepted"])}
+      <div class="screen__body">
+        <div class="success">
+          <div class="success__glow"><div class="success__seal">✓</div></div>
+          <p class="success__text">${t("taskAddedBody")}</p>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <p class="card__label">${t("taskAddedStatusLabel")}</p>
+          <p class="card__title report-status report-status--pending">${t("taskActiveBadge")}</p>
+          ${task ? `<p class="card__meta">${task.title}</p>` : ""}
+          <div class="btn-row" style="margin-top:18px">
+            <button type="button" class="btn btn--primary" data-action="view-my-tasks">${t("viewMyTasks")}</button>
+            <button type="button" class="btn btn--secondary" data-action="continue-proof">${t("continueProof")}</button>
+          </div>
+        </div>
+      </div>
+      ${renderTabBar("Tasks")}
+    </section>
+  `;
+}
+
+function renderTask() {
+  const task = getTaskWithCoord(selectedTask());
   if (!task) return renderMap();
+  const locale = appLocale();
+  const disabled = taskAcceptDisabled(task) ? " disabled" : "";
   return `
     <section class="screen is-active" data-screen="task">
       ${renderHeader({ ...screens.task, title: task.title, subtitle: `${task.reward} pts` })}
-      <div class="screen__body">
+      <div class="screen__body screen__body--scroll">
         ${mapContainer({ fit: false })}
         <div class="card" style="margin-top:16px">
-          <p class="card__label severity--${task.severity}">${task.severityLabel}</p>
+          <p class="card__label severity--${task.severity}">${getSeverityLabel(task.severity, locale)}</p>
           <h2 class="card__title">${task.title}</h2>
-          <p class="card__meta">${task.location} · ${task.distance} · ${task.reported}</p>
+          <p class="card__meta">${localizeLocationName(task.location, locale)} · ${task.distance} · ${formatTaskReported(task.createdAt)}</p>
           <p class="card__label" style="margin-top:18px">${t("reward")}</p>
           <p class="card__title" style="font-size:17px;color:var(--green-dark)">${task.reward} ${t("rewardPoints")} + ${task.badge}</p>
           <p class="card__meta" style="margin-top:12px">${t("taskChecklist")}</p>
-          <button type="button" class="btn btn--primary btn--block" style="margin-top:18px" data-action="accept-task">${state.acceptedTaskId === task.id ? t("continueProof") : t("acceptTask")}</button>
+          <button type="button" class="btn btn--primary btn--block" style="margin-top:18px" data-action="accept-task"${disabled}>${taskAcceptButton(task)}</button>
         </div>
+        ${renderTaskParams(task)}
+        ${renderCoordinationPanel(task)}
       </div>
       ${renderTabBar("Tasks")}
     </section>
@@ -471,7 +913,7 @@ function renderProof() {
             <li><span class="checklist__mark"></span>${locale === "ru" ? "Фото «после» с вашей камеры" : "Your after photo uploaded"}</li>
             <li><span class="checklist__mark"></span>${locale === "ru" ? "Мусор убран" : "Waste removed"}</li>
           </ul>
-          <button type="button" class="btn btn--primary btn--block" style="margin-top:18px" data-action="send-proof"${!beforeUrl ? " disabled" : ""}>${locale === "ru" ? "Отправить на проверку" : "Send for verification"}</button>
+          <button type="button" class="btn btn--primary btn--block" style="margin-top:18px" data-action="send-proof"${!beforeUrl || state.proofSubmitting ? " disabled" : ""}>${state.proofSubmitting ? t("proofSubmitting") : (locale === "ru" ? "Отправить на проверку" : "Send for verification")}</button>
         </div>
       </div>
       ${renderTabBar("Tasks")}
@@ -479,26 +921,25 @@ function renderProof() {
   `;
 }
 
-function renderVerify() {
-  const locale = appLocale();
+function renderProofSent() {
+  const task = selectedTask();
+  const reward = task?.reward ?? MVP.rewardPoints;
   return `
-    <section class="screen is-active" data-screen="verify">
-      ${renderHeader({
-        ...screens.verify,
-        title: locale === "ru" ? "Отправлено" : "Submitted",
-        subtitle: locale === "ru" ? "Ожидает проверки" : "Pending review"
-      })}
+    <section class="screen is-active" data-screen="proof-sent">
+      ${renderHeader(screens["proof-sent"])}
       <div class="screen__body">
         <div class="success">
-          <div class="success__glow"><div class="success__seal">…</div></div>
-          <p class="success__text">${locale === "ru" ? "Администратор проверит фото и начислит бонусы." : "An admin will review your photos and award points."}</p>
+          <div class="success__glow"><div class="success__seal">✓</div></div>
+          <p class="success__text">${t("proofSentBody")}</p>
         </div>
         <div class="card" style="margin-top:16px">
-          <p class="card__label">${locale === "ru" ? "Статус" : "Status"}</p>
-          <p class="card__title" style="font-size:22px;color:var(--amber)">pending</p>
-          <p class="card__meta">${locale === "ru" ? `После approve: +${MVP.rewardPoints} pts` : `After approve: +${MVP.rewardPoints} pts`}</p>
+          <p class="card__label">${t("proofSentStatusLabel")}</p>
+          <p class="card__title report-status report-status--pending">${t("taskPendingReviewBadge")}</p>
+          ${task ? `<p class="card__meta">${task.title}</p>` : ""}
+          <p class="card__meta" style="margin-top:12px">${proofRewardMessage(reward)}</p>
           <div class="btn-row" style="margin-top:18px">
-            <button type="button" class="btn btn--primary" data-action="next-task">${locale === "ru" ? "К карте" : "Back to map"}</button>
+            <button type="button" class="btn btn--primary" data-action="view-my-tasks">${t("viewMyTasks")}</button>
+            <button type="button" class="btn btn--secondary" data-action="next-task">${t("backToMap")}</button>
           </div>
         </div>
       </div>
@@ -507,32 +948,162 @@ function renderVerify() {
   `;
 }
 
-function renderActivitySection() {
-  const { reports, submissions } = state.activity;
-  if (!reports.length && !submissions.length) {
-    return `<p class="activity-empty">${t("activityEmpty")}</p>`;
+function renderReportStatsSection() {
+  const { pending, onMap } = state.reportStats;
+  return `
+    <div class="card" style="margin-top:16px">
+      <h2 class="card__title">${t("yourReports")}</h2>
+      <ul class="report-stats">
+        <li><strong>${pending}</strong><span>${t("reportsPendingLabel")}</span></li>
+        <li><strong>${onMap}</strong><span>${t("reportsOnMapLabel")}</span></li>
+      </ul>
+      ${renderReportActivityList()}
+    </div>
+  `;
+}
+
+function renderReportActivityList() {
+  const { reports } = state.activity;
+  const locale = appLocale();
+  if (!reports.length) {
+    return `<p class="activity-empty">${t("reportsEmpty")}</p>`;
   }
-  const reportItems = reports.map((item) => `
+  const items = reports.map((item) => `
     <li class="activity-item">
       <div>
-        <strong>${t("activityReport")}</strong>
-        <span>${item.location_name || item.category}</span>
+        <strong>${localizeLocationName(item.location_name, locale) || item.category}</strong>
+        <span>${item.category}</span>
       </div>
-      <span class="activity-item__status ${statusClass(item.status)}">${statusLabel(item.status)}</span>
+      <span class="activity-item__status ${statusClass(item.status)}">${reportStatusLabel(item.status)}</span>
       <time>${formatActivityDate(item.created_at)}</time>
     </li>
   `).join("");
+  return `<ul class="activity-list">${items}</ul>`;
+}
+
+function renderActivitySection() {
+  const { submissions } = state.activity;
+  if (!submissions.length) {
+    return `<p class="activity-empty">${t("activityEmpty")}</p>`;
+  }
+  const locale = appLocale();
   const subItems = submissions.map((item) => `
     <li class="activity-item">
       <div>
         <strong>${t("activityCleanup")}</strong>
-        <span>${item.tasks?.title || item.tasks?.location_name || "—"}</span>
+        <span>${item.tasks?.title || localizeLocationName(item.tasks?.location_name, locale) || "—"}</span>
       </div>
       <span class="activity-item__status ${statusClass(item.status)}">${statusLabel(item.status)}</span>
       <time>${formatActivityDate(item.created_at)}</time>
     </li>
   `).join("");
-  return `<ul class="activity-list">${reportItems}${subItems}</ul>`;
+  return `<ul class="activity-list">${subItems}</ul>`;
+}
+
+function renderActiveTasksSection() {
+  const count = activeTaskCount();
+  return `
+    <div class="card" style="margin-top:16px">
+      <h2 class="card__title">${t("activeTasksTitle")}</h2>
+      <p class="active-tasks-count"><strong>${count}</strong></p>
+    </div>
+  `;
+}
+
+function renderCommunityRankLegend() {
+  const tiers = ["novice", "explorer", "nature_keeper", "eco_hero"];
+  return `
+    <div class="card community-ranks">
+      <h2 class="card__title">${t("communityRanksTitle")}</h2>
+      <ul class="community-ranks__list">
+        ${tiers
+          .map(
+            (id) => `
+          <li class="community-ranks__item">
+            <span class="community-ranks__emoji">${rankEmoji(id)}</span>
+            <div>
+              <strong>${rankLabel(id, t)}</strong>
+              <span>${rankHint(id, t)}</span>
+            </div>
+          </li>`
+          )
+          .join("")}
+      </ul>
+    </div>
+  `;
+}
+
+function renderCommunityMember(member, position) {
+  const rankId = getReputationRank(member);
+  const isSelf = state.session?.user?.id === member.user_id;
+  const impact = member.confirmed_impact ?? confirmedImpact(member);
+  return `
+    <li class="community-member${isSelf ? " community-member--self" : ""}">
+      <span class="community-member__place">${position}</span>
+      <div class="community-member__avatar" aria-hidden="true">${(member.display_name || "?").charAt(0).toUpperCase()}</div>
+      <div class="community-member__body">
+        <div class="community-member__head">
+          <strong>${member.display_name}${isSelf ? ` · ${t("communityYou")}` : ""}</strong>
+          <span class="community-member__rank">${rankEmoji(rankId)} ${rankLabel(rankId, t)}</span>
+        </div>
+        <p class="community-member__points">${member.points.toLocaleString()} ${t("points")}</p>
+        <dl class="community-member__stats">
+          <div><dt>${t("communitySortReports")}</dt><dd>${member.reports_total ?? 0}</dd></div>
+          <div><dt>${t("communitySortCleanups")}</dt><dd>${member.cleanups_approved ?? 0}</dd></div>
+          <div><dt>${t("communitySortImpact")}</dt><dd>${impact}</dd></div>
+        </dl>
+      </div>
+    </li>
+  `;
+}
+
+function getSortedCommunityMembers() {
+  return sortCommunityMembers(state.community, state.communitySort);
+}
+
+function renderCommunity() {
+  const members = getSortedCommunityMembers();
+  const sorts = [
+    { id: "points", label: t("communitySortPoints") },
+    { id: "reports", label: t("communitySortReports") },
+    { id: "cleanups", label: t("communitySortCleanups") },
+    { id: "impact", label: t("communitySortImpact") }
+  ];
+  return `
+    <section class="screen is-active" data-screen="community">
+      ${renderHeader(screens.community)}
+      <div class="screen__body screen__body--scroll">
+        ${renderCommunityRankLegend()}
+        <div class="chip-row community-sort" style="margin-top:16px">
+          ${sorts
+            .map(
+              (sort) =>
+                `<button type="button" class="chip${state.communitySort === sort.id ? " is-active" : ""}" data-community-sort="${sort.id}">${sort.label}</button>`
+            )
+            .join("")}
+        </div>
+        ${state.communityLoading
+          ? `<p class="activity-empty">${t("communityLoading")}</p>`
+          : members.length
+            ? `<ol class="community-list">${members.map((m, i) => renderCommunityMember(m, i + 1)).join("")}</ol>`
+            : `<p class="activity-empty">${t("communityEmpty")}</p>`}
+      </div>
+      ${renderTabBar("Community")}
+    </section>
+  `;
+}
+
+async function loadCommunity() {
+  state.communityLoading = true;
+  render();
+  try {
+    state.community = await loadCommunityLeaderboard();
+    if (!state.community.length) state.community = DEMO_COMMUNITY;
+  } catch (_) {
+    state.community = DEMO_COMMUNITY;
+  } finally {
+    state.communityLoading = false;
+  }
 }
 
 function renderProfile() {
@@ -553,11 +1124,13 @@ function renderProfile() {
         <div class="card" style="margin-top:24px">
           <div class="stats-grid">
             <div><strong>${cleanups}</strong><span>${t("cleanups")}</span></div>
-            <div><strong>${MVP.pilotCityRu.slice(0, 4)}</strong><span>${t("pilot")}</span></div>
+            <div><strong>${pilotCityShort()}</strong><span>${t("pilot")}</span></div>
             <div><strong>${points.toLocaleString()}</strong><span>${t("points")}</span></div>
           </div>
         </div>
         ${state.session ? `
+          ${renderActiveTasksSection()}
+          ${renderReportStatsSection()}
           <div class="card" style="margin-top:16px">
             <h2 class="card__title">${t("activityTitle")}</h2>
             ${renderActivitySection()}
@@ -600,9 +1173,13 @@ const renderers = {
   auth: renderAuth,
   map: renderMap,
   report: renderReport,
+  "report-sent": renderReportSent,
+  "tasks-list": renderTasksList,
+  "task-accepted": renderTaskAccepted,
   task: renderTask,
   proof: renderProof,
-  verify: renderVerify,
+  "proof-sent": renderProofSent,
+  community: renderCommunity,
   profile: renderProfile,
   sponsor: renderSponsor
 };
@@ -615,13 +1192,17 @@ async function navigate(screen, options = {}) {
     state.onboardingDone = true;
   }
   if (screen === "profile") await loadActivity();
+  if (screen === "community") await loadCommunity();
+  if (screen === "task" && state.selectedTaskId) {
+    await refreshTaskCoordination(state.selectedTaskId);
+  }
   render();
 }
 
 function resolveScreen() {
   if (!state.onboardingDone && state.screen === "onboarding") return "onboarding";
   if (!state.onboardingDone && state.screen === "map") return "onboarding";
-  if (!state.session && ["report", "proof"].includes(state.screen)) return "auth";
+  if (!state.session && ["report", "proof", "proof-sent"].includes(state.screen)) return "auth";
   return state.screen;
 }
 
@@ -757,24 +1338,29 @@ function handleAction(action) {
       useCurrentLocationForReport();
       break;
     case "accept-task":
-      if (!requireAuth("task")) break;
-      {
-        const task = selectedTask();
-        if (task?.reporterId && state.session?.user?.id === task.reporterId) {
-          showToast(t("ownTask"));
-          break;
-        }
-        if (state.acceptedTaskId !== task?.id) {
-          state.acceptedTaskId = task.id;
-          showToast(t("taskAccepted"));
-          render();
-        } else {
-          navigate("proof");
-        }
-      }
+      handleAcceptTask();
+      break;
+    case "join-coordination":
+      handleJoinCoordination();
+      break;
+    case "force-take":
+      handleForceTake();
+      break;
+    case "view-proof-status":
+      navigate("proof-sent");
+      break;
+    case "view-my-tasks":
+      state.taskFilter = "mine";
+      navigate("tasks-list");
+      break;
+    case "continue-proof":
+      navigate("proof");
       break;
     case "send-proof":
       handleSendProof();
+      break;
+    case "go-profile":
+      navigate("profile");
       break;
     case "next-task":
       navigate("map");
@@ -797,6 +1383,92 @@ function handleAction(action) {
       break;
     default:
       break;
+  }
+}
+
+async function handleAcceptTask() {
+  if (!requireAuth("task")) return;
+  const task = getTaskWithCoord(selectedTask());
+  if (!task) return;
+  if (task.reporterId && state.session?.user?.id === task.reporterId) {
+    showToast(t("ownTask"));
+    return;
+  }
+  if (isPendingReviewTask(task.id)) {
+    navigate("proof-sent");
+    return;
+  }
+  if (isActiveTask(task.id)) {
+    navigate("proof");
+    return;
+  }
+  if (task.needsCoordination) {
+    if (!isUserInCoord(task, state.session.user.id)) {
+      await handleJoinCoordination();
+      return;
+    }
+    if (task.coordinationStatus !== "ready") {
+      showToast(t("coordWaiting"));
+      return;
+    }
+  }
+  addActiveTask(task);
+  state.selectedTaskId = task.id;
+  navigate("task-accepted");
+}
+
+async function handleJoinCoordination() {
+  if (!requireAuth("task")) return;
+  const task = getTaskWithCoord(selectedTask());
+  if (!task?.needsCoordination) return;
+  const coord = await joinTaskCoordination(task.id, state.session.user.id, task);
+  state.taskCoordination[task.id] = coord;
+  const updated = applyCoordinationToTask(task, coord);
+  const idx = state.tasks.findIndex((item) => item.id === task.id);
+  if (idx >= 0) state.tasks[idx] = updated;
+  if (coord.coordination_status === "ready") {
+    addActiveTask(updated);
+    state.selectedTaskId = task.id;
+    showToast(t("coordReady"));
+    navigate("task-accepted");
+  } else {
+    showToast(t("coordJoinedToast"));
+    render();
+  }
+}
+
+async function handleForceTake() {
+  if (!requireAuth("task")) return;
+  const task = getTaskWithCoord(selectedTask());
+  if (!task) return;
+  const coord = await requestForceTake(task.id, state.session.user.id, task);
+  state.taskCoordination[task.id] = coord;
+  const idx = state.tasks.findIndex((item) => item.id === task.id);
+  if (idx >= 0) state.tasks[idx] = applyCoordinationToTask(state.tasks[idx], coord);
+  if (coord.coordination_status === "ready") {
+    addActiveTask(applyCoordinationToTask(task, coord));
+    navigate("task-accepted");
+  } else {
+    showToast(t("forceTakeRequested"));
+    render();
+  }
+}
+
+async function handleConfirmForce(confirm) {
+  if (!requireAuth("task")) return;
+  const task = getTaskWithCoord(selectedTask());
+  if (!task) return;
+  const coord = await confirmForceTake(task.id, state.session.user.id, task, confirm);
+  state.taskCoordination[task.id] = coord;
+  const idx = state.tasks.findIndex((item) => item.id === task.id);
+  if (idx >= 0) state.tasks[idx] = applyCoordinationToTask(state.tasks[idx], coord);
+  if (coord.coordination_status === "ready") {
+    addActiveTask(applyCoordinationToTask(task, coord));
+    showToast(t("coordReady"));
+    navigate("task-accepted");
+  } else {
+    showToast(confirm ? t("forceTakeConfirmed") : t("forceTakeRejected"));
+    render();
   }
 }
 
@@ -843,6 +1515,7 @@ async function handleSignOut() {
 
 async function handleSubmitReport() {
   if (!requireAuth("report")) return;
+  if (state.reportSubmitting) return;
   if (!state.reportPhotoFile) {
     showToast(t("missingPhoto"));
     return;
@@ -856,6 +1529,12 @@ async function handleSubmitReport() {
     showToast(t("missingLocation"));
     return;
   }
+  if (state.reportBinsNearby === null || state.reportTransitAccessible === null) {
+    showToast(t("missingReportParams"));
+    return;
+  }
+  state.reportSubmitting = true;
+  render();
   try {
     await createReport({
       userId: state.session.user.id,
@@ -863,15 +1542,25 @@ async function handleSubmitReport() {
       lat: reportLocation.lat,
       lng: reportLocation.lng,
       photoFile: state.reportPhotoFile,
-      locale: appLocale()
+      locale: appLocale(),
+      scale: state.reportScale,
+      binsNearby: state.reportBinsNearby,
+      cleanupByHand: state.reportCleanupByHand,
+      transitAccessible: state.reportTransitAccessible
     });
     setPhotoFile("reportPhoto", null);
     state.reportLocation = null;
-    await loadTasks();
-    showToast(t("reportSent"));
-    navigate("map");
+    state.reportScale = "medium";
+    state.reportBinsNearby = null;
+    state.reportCleanupByHand = true;
+    state.reportTransitAccessible = null;
+    await Promise.all([loadTasks(), loadActivity()]);
+    navigate("report-sent");
   } catch (err) {
     showToast(err.message || String(err));
+  } finally {
+    state.reportSubmitting = false;
+    render();
   }
 }
 
@@ -888,6 +1577,7 @@ async function useCurrentLocationForReport() {
 
 async function handleSendProof() {
   if (!requireAuth("proof")) return;
+  if (state.proofSubmitting) return;
   const task = selectedTask();
   if (!task) return;
   if (!task.beforePhotoPath) {
@@ -898,6 +1588,8 @@ async function handleSendProof() {
     showToast(t("missingProof"));
     return;
   }
+  state.proofSubmitting = true;
+  render();
   try {
     await createSubmission({
       userId: state.session.user.id,
@@ -906,18 +1598,23 @@ async function handleSendProof() {
       afterFile: state.proofAfterFile
     });
     setPhotoFile("proofAfter", null);
-    state.acceptedTaskId = null;
-    await loadTasks();
-    showToast(t("proofSent"));
-    navigate("verify");
+    markTaskPendingReview(task);
+    state.selectedTaskId = task.id;
+    await Promise.all([loadTasks(), loadActivity()]);
+    navigate("proof-sent");
   } catch (err) {
     if (err.code === "23505" || /duplicate/i.test(err.message || "")) {
       showToast(t("taskTaken"));
-      state.acceptedTaskId = null;
-      await loadTasks();
+      markTaskPendingReview(task);
+      state.selectedTaskId = task.id;
+      await loadActivity();
+      navigate("proof-sent");
     } else {
       showToast(err.message || String(err));
     }
+  } finally {
+    state.proofSubmitting = false;
+    render();
   }
 }
 
@@ -925,11 +1622,12 @@ function handleTab(tab) {
   const routes = {
     Map: "map",
     Report: "report",
-    Tasks: state.acceptedTaskId ? "proof" : "task",
+    Tasks: "tasks-list",
+    Community: "community",
     Profile: "profile"
   };
   const target = routes[tab] || "map";
-  if ((target === "report" || target === "proof") && !requireAuth(target)) {
+  if ((target === "report" || target === "proof" || target === "proof-sent") && !requireAuth(target)) {
     return;
   }
   if (target === "profile") {
@@ -949,9 +1647,56 @@ phone.addEventListener("change", (event) => {
 });
 
 phone.addEventListener("click", (event) => {
+  const taskEl = event.target.closest("[data-task-id]");
+  if (taskEl) {
+    state.selectedTaskId = taskEl.dataset.taskId;
+    let target = "task";
+    if (isPendingReviewTask(state.selectedTaskId)) target = "proof-sent";
+    else if (isActiveTask(state.selectedTaskId)) target = "proof";
+    if ((target === "proof" || target === "proof-sent") && !requireAuth("proof")) return;
+    navigate(target);
+    return;
+  }
+
+  const filterEl = event.target.closest("[data-task-filter]");
+  if (filterEl) {
+    state.taskFilter = filterEl.dataset.taskFilter;
+    render();
+    return;
+  }
+
+  const communitySortEl = event.target.closest("[data-community-sort]");
+  if (communitySortEl) {
+    state.communitySort = communitySortEl.dataset.communitySort;
+    render();
+    return;
+  }
+
   const actionEl = event.target.closest("[data-action]");
   if (actionEl) {
-    handleAction(actionEl.dataset.action);
+    const action = actionEl.dataset.action;
+    if (action === "confirm-force") {
+      handleConfirmForce(actionEl.dataset.confirm === "true");
+      return;
+    }
+    handleAction(action);
+    return;
+  }
+
+  const scaleEl = event.target.closest("[data-report-scale]");
+  if (scaleEl) {
+    state.reportScale = scaleEl.dataset.reportScale;
+    render();
+    return;
+  }
+
+  const boolEl = event.target.closest("[data-report-bool]");
+  if (boolEl) {
+    const val = boolEl.dataset.boolValue === "true";
+    if (boolEl.dataset.reportBool === "binsNearby") state.reportBinsNearby = val;
+    if (boolEl.dataset.reportBool === "cleanupByHand") state.reportCleanupByHand = val;
+    if (boolEl.dataset.reportBool === "transitAccessible") state.reportTransitAccessible = val;
+    render();
     return;
   }
 
@@ -1011,9 +1756,8 @@ async function loadTasks() {
   if (!state.tasks.find((task) => task.id === state.selectedTaskId)) {
     state.selectedTaskId = state.tasks[0]?.id || null;
   }
-  if (state.acceptedTaskId && !state.tasks.find((task) => task.id === state.acceptedTaskId)) {
-    state.acceptedTaskId = null;
-  }
+  pruneMyTasks();
+  await refreshAllCoordination();
 }
 
 async function init() {

@@ -1,11 +1,18 @@
 import { appLocale } from "./mvp-settings.js";
 import { photoPublicUrl } from "./photos.js";
+import { minParticipantsForScale, needsCoordination } from "./task-scale.js";
 
 const SEVERITY = {
   high: { pinColor: "red", pinLabel: "High", en: "High pollution", ru: "Сильное загрязнение" },
   medium: { pinColor: "amber", pinLabel: "Med", en: "Medium pollution", ru: "Среднее загрязнение" },
   low: { pinColor: "green", pinLabel: "Low", en: "Low pollution", ru: "Слабое загрязнение" }
 };
+
+export function getSeverityLabel(severity, locale) {
+  const meta = SEVERITY[severity] || SEVERITY.medium;
+  const loc = locale || appLocale();
+  return loc === "ru" ? meta.ru : meta.en;
+}
 
 export function haversineKm(a, b) {
   if (!a || !b) return null;
@@ -38,14 +45,17 @@ function formatReported(iso) {
   return locale === "ru" ? `${hrs} ч назад` : `${hrs} hr ago`;
 }
 
+export { formatReported as formatTaskReported };
+
 export function filterPlayableTasks(tasks) {
   return tasks.filter((task) => task.beforePhotoPath);
 }
 
 export function normalizeTask(row, userLocation) {
   const meta = SEVERITY[row.severity] || SEVERITY.medium;
-  const locale = appLocale();
+  const scale = row.scale || "small";
   const km = userLocation ? haversineKm(userLocation, { lat: row.lat, lng: row.lng }) : null;
+  const minParticipants = row.min_participants ?? minParticipantsForScale(scale);
   return {
     id: row.id,
     title: row.title,
@@ -53,10 +63,21 @@ export function normalizeTask(row, userLocation) {
     lat: row.lat,
     lng: row.lng,
     severity: row.severity,
-    severityLabel: locale === "ru" ? meta.ru : meta.en,
+    severityLabel: getSeverityLabel(row.severity),
     reward: row.reward_points,
     badge: row.category + " badge",
     category: row.category,
+    scale,
+    binsNearby: row.bins_nearby ?? null,
+    cleanupByHand: row.cleanup_by_hand ?? true,
+    transitAccessible: row.transit_accessible ?? null,
+    minParticipants,
+    needsCoordination: needsCoordination(scale),
+    participantCount: row.participant_count ?? 0,
+    coordinationStatus: row.coordination_status || (needsCoordination(scale) ? "gathering" : "solo"),
+    participantIds: row.participant_ids || [],
+    forceTake: row.force_take || null,
+    createdAt: row.created_at,
     reported: formatReported(row.created_at),
     pinColor: meta.pinColor,
     pinLabel: meta.pinLabel,
@@ -79,7 +100,9 @@ export function sortByDistance(tasks) {
 export async function loadTasksFromSupabase(supabase, userLocation) {
   const { data, error } = await supabase
     .from("tasks")
-    .select("id, title, location_name, lat, lng, severity, reward_points, category, created_at, status, before_photo_path, reporter_id")
+    .select(
+      "id, title, location_name, lat, lng, severity, reward_points, category, created_at, status, before_photo_path, reporter_id, scale, bins_nearby, cleanup_by_hand, transit_accessible, min_participants, coordination_status"
+    )
     .eq("status", "open")
     .not("before_photo_path", "is", null)
     .order("created_at", { ascending: false });

@@ -9,30 +9,48 @@ export const FALLBACK_ROWS = [
     severity: "medium",
     reward_points: 240,
     category: "Plastic",
+    scale: "small",
+    bins_nearby: true,
+    cleanup_by_hand: true,
+    transit_accessible: true,
+    min_participants: 1,
+    coordination_status: "solo",
     created_at: new Date(Date.now() - 18 * 60000).toISOString(),
     status: "open"
   },
   {
     id: "fallback-patriarch",
-    title: "Park bench litter",
+    title: "Park bench litter zone",
     location_name: "Patriarch Ponds, Moscow",
     lat: 55.7642,
     lng: 37.5917,
     severity: "high",
     reward_points: 320,
     category: "Mixed",
+    scale: "medium",
+    bins_nearby: false,
+    cleanup_by_hand: true,
+    transit_accessible: true,
+    min_participants: 5,
+    coordination_status: "gathering",
     created_at: new Date(Date.now() - 42 * 60000).toISOString(),
     status: "open"
   },
   {
     id: "fallback-sparrow",
-    title: "Glass near the path",
+    title: "Embankment dump site",
     location_name: "Sparrow Hills, Moscow",
     lat: 55.7103,
     lng: 37.5593,
-    severity: "low",
-    reward_points: 180,
-    category: "Glass",
+    severity: "high",
+    reward_points: 480,
+    category: "Mixed",
+    scale: "large",
+    bins_nearby: false,
+    cleanup_by_hand: false,
+    transit_accessible: false,
+    min_participants: 10,
+    coordination_status: "gathering",
     created_at: new Date(Date.now() - 120 * 60000).toISOString(),
     status: "open"
   }
@@ -55,3 +73,5 @@ export const CAMPAIGN = {
 };
 
 export const REPORT_CATEGORIES = ["Plastic", "Glass", "Mixed"];
+
+export const REPORT_SCALES = ["small", "medium", "large"];

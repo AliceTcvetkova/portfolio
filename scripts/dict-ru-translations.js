@@ -10,6 +10,7 @@ module.exports = {
   "100+ interviews": "100+ интервью",
   "10–20 interviews with potential users.": "10–20 интервью с потенциальными пользователями.",
   "130": "130",
+  "120 teams": "120 команд",
   "130 teams": "130 команд",
   "1–3 rooms": "1–3 комнаты",
   "2,000+ content units": "2 000+ единиц контента",
@@ -238,6 +239,8 @@ module.exports = {
   "Export & permanence": "Экспорт и долговечность",
   "Extra cost for development and maintenance": "Дополнительные затраты на разработку и поддержку",
   "Family spaces for shared use.": "Семейные пространства для совместного использования.",
+  "Federal EdTech platform · 120 teams nationwide.":
+    "Федеральная EdTech-платформа · 120 команд по стране.",
   "Federal EdTech platform · 130 teams nationwide.":
     "Федеральная EdTech-платформа · 130 команд по стране.",
   "Feel that important memories are not lost.":

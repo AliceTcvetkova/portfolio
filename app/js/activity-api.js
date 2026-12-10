@@ -25,3 +25,22 @@ export async function loadUserActivity(userId) {
     submissions: subsRes.data || []
   };
 }
+
+export async function loadReportStats(userId) {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from("reports")
+    .select("status")
+    .eq("user_id", userId);
+
+  if (error) throw error;
+
+  let pending = 0;
+  let onMap = 0;
+  for (const row of data || []) {
+    if (row.status === "pending") pending += 1;
+    else if (row.status === "approved") onMap += 1;
+  }
+
+  return { pending, onMap };
+}
