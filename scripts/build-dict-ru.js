@@ -171,6 +171,8 @@ function buildAttrsDict() {
       "Карта релиза Early Payments для 20+ команд",
     "Illustrative workflow for creating an educational program across Developer, IRPO Moderator, FUMO, and Experts":
       "Иллюстративный процесс создания образовательной программы: разработчик, модератор IRPO, ФУМО и эксперты",
+    "Digital educational content ecosystem — one methodology, one system, 120+ teams across Russia":
+      "Экосистема цифрового образовательного контента — одна методология, одна система, 120+ команд по России",
     "Digital educational content ecosystem — one methodology, one system, 130+ teams across Russia":
       "Экосистема цифрового образовательного контента — одна методология, одна система, 130+ команд по России",
     "Bear waving": "Медведь машет лапой",

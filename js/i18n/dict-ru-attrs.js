@@ -13,6 +13,7 @@ window.SITE_I18N_RU_ATTRS = {
   "Continue": "Продолжить",
   "Locus Chamber slide": "Слайд Locus Chamber",
   "Clean Map · Alice Tsvetkova": "Clean Map · Alice Tsvetkova",
+  "Digital educational content ecosystem — one methodology, one system, 120+ teams across Russia": "Экосистема цифрового образовательного контента — одна методология, одна система, 120+ команд по России",
   "Digital educational content ecosystem — one methodology, one system, 130+ teams across Russia": "Экосистема цифрового образовательного контента — одна методология, одна система, 130+ команд по России",
   "Discovery": "Discovery",
   "Early Payments release delivery map across 20+ teams": "Карта релиза Early Payments для 20+ команд",

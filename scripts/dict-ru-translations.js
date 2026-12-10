@@ -193,6 +193,8 @@ module.exports = {
   "Development Management": "Управление разработкой",
   "Device-native storage:": "Нативное хранилище устройства:",
   "Digital Educational Content Ecosystem": "Экосистема цифрового образовательного контента",
+  "Digital educational content ecosystem — one methodology, one system, 120+ teams":
+    "Экосистема цифрового образовательного контента — одна методология, одна система, 120+ команд",
   "Digital educational content ecosystem — one methodology, one system, 130+ teams":
     "Экосистема цифрового образовательного контента — одна методология, одна система, 130+ команд",
   "Digital payments to support sponsor-funded rewards.":
